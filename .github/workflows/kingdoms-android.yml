@@ -15,7 +15,7 @@ permissions:
 
 jobs:
   build:
-    name: Preparar e compilar KINGDOMS
+    name: Extrair, configurar e compilar KINGDOMS
     runs-on: ubuntu-22.04
 
     env:
@@ -44,6 +44,7 @@ jobs:
             exit 1
           fi
 
+          echo "Arquivo encontrado: $ZIP_FILE"
           unzip -o "$ZIP_FILE" -d extracted
 
           PROJECT_FILE=$(find extracted -name project.godot -print -quit)
@@ -66,14 +67,56 @@ jobs:
 
           PROJECT_DIR=$(dirname "$PROJECT_FILE")
 
-          rsync -a --exclude='.git/' "$PROJECT_DIR/" "$GITHUB_WORKSPACE/"
+          rsync -a \
+            --exclude='.git/' \
+            --exclude='.github/' \
+            "$PROJECT_DIR/" "$GITHUB_WORKSPACE/"
 
           rm -rf extracted
 
           test -f project.godot
           test -f export_presets.cfg
 
-          echo "Projeto e preset original encontrados."
+          echo "Projeto extraido."
+
+      - name: Corrigir configuracao de texturas Android
+        shell: bash
+        run: |
+          set -e
+
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+
+          path = Path("project.godot")
+          content = path.read_text(encoding="utf-8")
+
+          key = "textures/vram_compression/import_etc2_astc"
+
+          pattern = re.compile(
+              r"(?m)^" + re.escape(key) + r"\s*=.*$"
+          )
+
+          if pattern.search(content):
+              content = pattern.sub(key + "=true", content)
+          elif re.search(r"(?m)^\[rendering\]\s*$", content):
+              content = re.sub(
+                  r"(?m)^(\[rendering\]\s*)$",
+                  r"\1\n" + key + "=true",
+                  content,
+                  count=1
+              )
+          else:
+              content = content.rstrip() + \
+                  "\n\n[rendering]\n" + key + "=true\n"
+
+          path.write_text(content, encoding="utf-8")
+
+          print("Compressao ETC2/ASTC ativada.")
+          print("Configuracao:", key + "=true")
+          PY
+
+          grep -n -A 8 '^\[rendering\]' project.godot
 
       - name: Configurar Java
         uses: actions/setup-java@v4
@@ -81,12 +124,13 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Configurar Android SDK
+      - name: Instalar Android SDK
         shell: bash
         run: |
           set -e
 
-          SDKMANAGER=$(find "$ANDROID_HOME/cmdline-tools" -type f -name sdkmanager | sort -V | tail -n 1)
+          SDKMANAGER=$(find "$ANDROID_HOME/cmdline-tools" \
+            -type f -name sdkmanager | sort -V | tail -n 1)
 
           if [ -z "$SDKMANAGER" ]; then
             echo "ERRO: sdkmanager nao encontrado."
@@ -102,6 +146,8 @@ jobs:
             "ndk;23.2.8568313" \
             "cmake;3.10.2.4988404"
 
+          echo "Android SDK instalado."
+
       - name: Instalar Godot 4.3
         run: |
           wget -q \
@@ -109,8 +155,11 @@ jobs:
             -O godot.zip
 
           unzip -o godot.zip -d godot-bin
+
           chmod +x godot-bin/Godot_v4.3-stable_linux.x86_64
-          sudo mv godot-bin/Godot_v4.3-stable_linux.x86_64 /usr/local/bin/godot
+
+          sudo mv godot-bin/Godot_v4.3-stable_linux.x86_64 \
+            /usr/local/bin/godot
 
           godot --version
 
@@ -142,7 +191,7 @@ jobs:
             -validity 10000 \
             -dname "CN=Android Debug,O=Android,C=US"
 
-      - name: Configurar caminhos Android
+      - name: Configurar caminhos do Godot
         shell: bash
         run: |
           mkdir -p ~/.config/godot
@@ -162,17 +211,9 @@ jobs:
           echo "SDK: $ANDROID_HOME"
           echo "Java: $JAVA_HOME"
 
-      - name: Preservar e verificar preset original
-        shell: bash
+      - name: Verificar preset Android
         run: |
           set -e
-
-          if [ ! -f export_presets.cfg ]; then
-            echo "ERRO: export_presets.cfg nao existe no projeto."
-            exit 1
-          fi
-
-          sed -i 's/^[[:space:]]*//' export_presets.cfg
 
           if ! grep -q 'platform="Android"' export_presets.cfg; then
             echo "ERRO: preset Android nao encontrado."
@@ -180,27 +221,17 @@ jobs:
             exit 1
           fi
 
-          echo "Preset original:"
+          echo "Preset Android encontrado."
           cat export_presets.cfg
 
-      - name: Importar recursos do projeto
+      - name: Importar recursos
         run: |
           godot --headless --editor --path . --quit
 
-      - name: Verificar configuracao de exportacao
+      - name: Compilar APK
         shell: bash
         run: |
-          set +e
-
-          godot --headless --editor --path . --quit --verbose \
-            2>&1 | tee godot-validation.log
-
-          echo "Verificacao concluida."
-
-      - name: Exportar APK
-        shell: bash
-        run: |
-          set -o pipefail
+          set -e
           mkdir -p build
 
           godot --headless --verbose \
@@ -211,10 +242,9 @@ jobs:
 
           test -s build/KINGDOMS.apk
 
-          echo "APK criado!"
+          echo "APK gerado com sucesso!"
 
-      - name: Publicar APK
-        if: success()
+      - name: Disponibilizar APK
         uses: actions/upload-artifact@v4
         with:
           name: KINGDOMS-ANDROID-APK
@@ -222,14 +252,14 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-      - name: Guardar logs de diagnostico
+      - name: Guardar diagnosticos
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: KINGDOMS-LOGS
           path: |
-            godot-validation.log
             build-export.log
+            project.godot
             export_presets.cfg
           if-no-files-found: warn
           retention-days: 7
