@@ -15,7 +15,7 @@ permissions:
 
 jobs:
   build:
-    name: Extrair projeto e gerar APK
+    name: Preparar e compilar KINGDOMS
     runs-on: ubuntu-22.04
 
     env:
@@ -31,7 +31,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y unzip rsync wget
 
-      - name: Extrair projeto ZIP
+      - name: Extrair projeto
         shell: bash
         run: |
           set -e
@@ -40,21 +40,22 @@ jobs:
           ZIP_FILE=$(find . -maxdepth 1 -type f -iname "*.zip" | head -n 1)
 
           if [ -z "$ZIP_FILE" ]; then
-            echo "ERRO: Nenhum ZIP encontrado na raiz."
+            echo "ERRO: ZIP nao encontrado."
             exit 1
           fi
 
-          echo "ZIP: $ZIP_FILE"
           unzip -o "$ZIP_FILE" -d extracted
 
           PROJECT_FILE=$(find extracted -name project.godot -print -quit)
 
           if [ -z "$PROJECT_FILE" ]; then
             NESTED_ZIP=$(find extracted -type f -iname "*.zip" -print -quit)
+
             if [ -n "$NESTED_ZIP" ]; then
               mkdir -p extracted/nested
               unzip -o "$NESTED_ZIP" -d extracted/nested
             fi
+
             PROJECT_FILE=$(find extracted -name project.godot -print -quit)
           fi
 
@@ -64,12 +65,15 @@ jobs:
           fi
 
           PROJECT_DIR=$(dirname "$PROJECT_FILE")
+
           rsync -a --exclude='.git/' "$PROJECT_DIR/" "$GITHUB_WORKSPACE/"
 
           rm -rf extracted
-          test -f project.godot
 
-          echo "Projeto extraido na raiz."
+          test -f project.godot
+          test -f export_presets.cfg
+
+          echo "Projeto e preset original encontrados."
 
       - name: Configurar Java
         uses: actions/setup-java@v4
@@ -77,7 +81,7 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Instalar Android SDK, NDK e CMake
+      - name: Configurar Android SDK
         shell: bash
         run: |
           set -e
@@ -89,8 +93,6 @@ jobs:
             exit 1
           fi
 
-          echo "Usando: $SDKMANAGER"
-
           yes | "$SDKMANAGER" --licenses || true
 
           "$SDKMANAGER" --install \
@@ -99,8 +101,6 @@ jobs:
             "build-tools;34.0.0" \
             "ndk;23.2.8568313" \
             "cmake;3.10.2.4988404"
-
-          echo "Android SDK instalado."
 
       - name: Instalar Godot 4.3
         run: |
@@ -114,7 +114,7 @@ jobs:
 
           godot --version
 
-      - name: Instalar templates Android do Godot
+      - name: Instalar templates Android
         run: |
           mkdir -p ~/.local/share/godot/export_templates/4.3.stable
 
@@ -128,7 +128,7 @@ jobs:
           cp templates/templates/* \
             ~/.local/share/godot/export_templates/4.3.stable/
 
-      - name: Criar chave Android
+      - name: Criar chave de depuracao
         run: |
           mkdir -p ~/.android
 
@@ -142,7 +142,7 @@ jobs:
             -validity 10000 \
             -dname "CN=Android Debug,O=Android,C=US"
 
-      - name: Configurar caminhos do Godot
+      - name: Configurar caminhos Android
         shell: bash
         run: |
           mkdir -p ~/.config/godot
@@ -159,80 +159,62 @@ jobs:
           EOF
 
           java -version
+          echo "SDK: $ANDROID_HOME"
           echo "Java: $JAVA_HOME"
-          echo "Android SDK: $ANDROID_HOME"
 
-      - name: Preparar preset Android
+      - name: Preservar e verificar preset original
         shell: bash
         run: |
-          cat > export_presets.cfg <<'EOF'
-          [preset.0]
-          name="Android"
-          platform="Android"
-          runnable=true
-          dedicated_server=false
-          custom_features=""
-          export_filter="all_resources"
-          include_filter=""
-          exclude_filter=""
-          export_path="build/KINGDOMS.apk"
-          encryption_include_filters=""
-          encryption_exclude_filters=""
-          encrypt_pck=false
-          encrypt_directory=false
-
-          [preset.0.options]
-          custom_template/debug=""
-          custom_template/release=""
-          gradle_build/use_gradle_build=false
-          gradle_build/export_format=0
-          architectures/armeabi-v7a=false
-          architectures/arm64-v8a=true
-          architectures/x86=false
-          architectures/x86_64=false
-          version/code=1
-          version/name="1.0.0"
-          package/unique_name="com.kingdoms.valedoreino"
-          package/name="KINGDOMS"
-          package/signed=false
-          screen/immersive_mode=true
-          screen/orientation=1
-          user_data_backup/allow=true
-          permissions/internet=false
-          EOF
-
-      - name: Verificar projeto
-        run: |
           set -e
-          test -f project.godot
 
-          echo "Cenas:"
-          find . -name "*.tscn" | head -30
+          if [ ! -f export_presets.cfg ]; then
+            echo "ERRO: export_presets.cfg nao existe no projeto."
+            exit 1
+          fi
 
-          echo "Modelos:"
-          find . \( -name "*.glb" -o -name "*.gltf" \) | head -30
+          sed -i 's/^[[:space:]]*//' export_presets.cfg
 
-          echo "Scripts:"
-          find . -name "*.gd" | head -30
+          if ! grep -q 'platform="Android"' export_presets.cfg; then
+            echo "ERRO: preset Android nao encontrado."
+            cat export_presets.cfg
+            exit 1
+          fi
 
-      - name: Importar recursos
+          echo "Preset original:"
+          cat export_presets.cfg
+
+      - name: Importar recursos do projeto
         run: |
           godot --headless --editor --path . --quit
 
-      - name: Gerar APK Android
+      - name: Verificar configuracao de exportacao
+        shell: bash
         run: |
-          set -e
+          set +e
+
+          godot --headless --editor --path . --quit --verbose \
+            2>&1 | tee godot-validation.log
+
+          echo "Verificacao concluida."
+
+      - name: Exportar APK
+        shell: bash
+        run: |
+          set -o pipefail
           mkdir -p build
 
           godot --headless --verbose \
             --path . \
             --export-debug "Android" \
-            build/KINGDOMS.apk
+            build/KINGDOMS.apk \
+            2>&1 | tee build-export.log
 
           test -s build/KINGDOMS.apk
-          echo "APK gerado com sucesso!"
 
-      - name: Disponibilizar APK
+          echo "APK criado!"
+
+      - name: Publicar APK
+        if: success()
         uses: actions/upload-artifact@v4
         with:
           name: KINGDOMS-ANDROID-APK
@@ -240,15 +222,14 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-      - name: Disponibilizar projeto
+      - name: Guardar logs de diagnostico
+        if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: KINGDOMS-PROJETO
+          name: KINGDOMS-LOGS
           path: |
-            project.godot
+            godot-validation.log
+            build-export.log
             export_presets.cfg
-            scenes/
-            scripts/
-            assets/
           if-no-files-found: warn
-          retention-days: 14
+          retention-days: 7
