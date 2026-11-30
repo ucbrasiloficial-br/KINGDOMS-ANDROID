@@ -15,7 +15,7 @@ permissions:
 
 jobs:
   build:
-    name: Gerar APK Android
+    name: Compilar KINGDOMS APK
     runs-on: ubuntu-22.04
 
     env:
@@ -33,19 +33,17 @@ jobs:
 
       - name: Localizar ZIP
         run: |
-          find . -maxdepth 1 -type f -iname "*.zip"
-
           ZIP_FILE=$(find . -maxdepth 1 -type f -iname "*.zip" | head -n 1)
 
           if [ -z "$ZIP_FILE" ]; then
-            echo "ERRO: Nenhum ZIP encontrado."
+            echo "ERRO: ZIP nao encontrado na raiz."
             exit 1
           fi
 
           echo "ZIP_FILE=$ZIP_FILE" >> "$GITHUB_ENV"
           echo "ZIP encontrado: $ZIP_FILE"
 
-      - name: Extrair projeto
+      - name: Extrair projeto na raiz
         run: |
           mkdir -p extracted
           unzip -o "$ZIP_FILE" -d extracted
@@ -64,8 +62,8 @@ jobs:
           fi
 
           if [ -z "$PROJECT_FILE" ]; then
-            echo "ERRO: project.godot nao encontrado."
-            find extracted -maxdepth 4 -type f | head -100
+            echo "ERRO: projeto Godot nao encontrado."
+            find extracted -maxdepth 5 -type f | head -100
             exit 1
           fi
 
@@ -78,7 +76,10 @@ jobs:
 
           test -f project.godot
 
-          echo "Projeto extraido na raiz!"
+          # Remove as copias extraidas para evitar projetos Godot aninhados.
+          rm -rf extracted
+
+          echo "Projeto preparado na raiz."
 
       - name: Configurar Java
         uses: actions/setup-java@v4
@@ -86,27 +87,21 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Configurar Android SDK e aceitar licencas
+      - name: Configurar Android SDK
         run: |
           SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
 
-          if [ ! -f "$SDKMANAGER" ]; then
-            echo "ERRO: sdkmanager nao encontrado."
-            find "$ANDROID_HOME/cmdline-tools" -name sdkmanager
-            exit 1
-          fi
+          test -f "$SDKMANAGER"
+
+          yes | "$SDKMANAGER" --licenses || true
+
+          "$SDKMANAGER" --install \
+            "platform-tools" \
+            "platforms;android-34" \
+            "build-tools;34.0.0"
 
           echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
           echo "$ANDROID_HOME/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
-
-          yes | "$SDKMANAGER" --licenses
-
-          yes | "$SDKMANAGER" --install \
-            "platform-tools" \
-            "platforms;android-35" \
-            "build-tools;35.0.0"
-
-          echo "Android SDK configurado!"
 
       - name: Instalar Godot 4.3
         run: |
@@ -122,7 +117,7 @@ jobs:
 
           godot --version
 
-      - name: Instalar templates Godot
+      - name: Instalar templates Android
         run: |
           mkdir -p ~/.local/share/godot/export_templates/4.3.stable
 
@@ -136,14 +131,7 @@ jobs:
           cp templates/templates/* \
             ~/.local/share/godot/export_templates/4.3.stable/
 
-      - name: Verificar projeto
-        run: |
-          test -f project.godot
-          test -f export_presets.cfg
-
-          echo "Projeto e preset encontrados."
-
-      - name: Preparar chave de depuracao
+      - name: Criar chave de depuracao
         run: |
           mkdir -p ~/.android
 
@@ -157,6 +145,64 @@ jobs:
             -validity 10000 \
             -dname "CN=Android Debug,O=Android,C=US"
 
+      - name: Configurar exportacao Android do Godot
+        run: |
+          mkdir -p ~/.config/godot
+
+          cat > ~/.config/godot/editor_settings-4.tres <<'EOF'
+          [gd_resource type="EditorSettings" format=3]
+
+          [resource]
+          export/android/android_sdk_path = "/usr/local/lib/android/sdk"
+          export/android/java_sdk_path = "/usr/lib/jvm/temurin-17-jdk-amd64"
+          export/android/debug_keystore = "/home/runner/.android/debug.keystore"
+          export/android/debug_keystore_user = "androiddebugkey"
+          export/android/debug_keystore_pass = "android"
+          EOF
+
+      - name: Validar projeto
+        run: |
+          test -f project.godot
+          test -f scenes/main.tscn
+
+          cat > export_presets.cfg <<'EOF'
+          [preset.0]
+          name="Android"
+          platform="Android"
+          runnable=true
+          dedicated_server=false
+          custom_features=""
+          export_filter="all_resources"
+          include_filter=""
+          exclude_filter=""
+          export_path="build/KINGDOMS.apk"
+          encryption_include_filters=""
+          encryption_exclude_filters=""
+          encrypt_pck=false
+          encrypt_directory=false
+
+          [preset.0.options]
+          custom_template/debug=""
+          custom_template/release=""
+          gradle_build/use_gradle_build=false
+          gradle_build/export_format=0
+          architectures/armeabi-v7a=false
+          architectures/arm64-v8a=true
+          architectures/x86=false
+          architectures/x86_64=false
+          version/code=1
+          version/name="1.0.0"
+          package/unique_name="com.kingdoms.valedoreino"
+          package/name="KINGDOMS"
+          package/signed=false
+          screen/immersive_mode=true
+          screen/orientation=1
+          user_data_backup/allow=true
+          permissions/internet=false
+          EOF
+
+          echo "Projeto e preset preparados."
+
       - name: Importar recursos
         run: |
           godot --headless --editor --path . --quit
@@ -165,14 +211,14 @@ jobs:
         run: |
           mkdir -p build
 
-          godot --headless \
+          godot --headless --verbose \
             --path . \
             --export-debug "Android" \
             build/KINGDOMS.apk
 
           test -s build/KINGDOMS.apk
 
-          echo "APK gerado!"
+          echo "APK compilado com sucesso!"
 
       - name: Publicar APK
         uses: actions/upload-artifact@v4
@@ -182,7 +228,7 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-      - name: Publicar projeto extraido
+      - name: Publicar projeto
         uses: actions/upload-artifact@v4
         with:
           name: KINGDOMS-PROJETO
