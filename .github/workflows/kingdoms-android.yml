@@ -1,5 +1,5 @@
 
-name: KINGDOMS - Extrair ZIP e Compilar Android
+name: KINGDOMS - Extrair e Compilar Android
 
 on:
   workflow_dispatch:
@@ -15,11 +15,15 @@ permissions:
 
 jobs:
   build:
-    name: Extrair projeto e gerar APK
+    name: Gerar APK Android
     runs-on: ubuntu-22.04
 
+    env:
+      ANDROID_HOME: /usr/local/lib/android/sdk
+      ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+
     steps:
-      - name: Baixar repositório
+      - name: Baixar repositorio
         uses: actions/checkout@v4
 
       - name: Instalar ferramentas
@@ -27,35 +31,28 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y unzip rsync wget
 
-      - name: Localizar ZIP automaticamente
+      - name: Localizar ZIP
         run: |
-          echo "Procurando arquivos ZIP na raiz..."
-
           find . -maxdepth 1 -type f -iname "*.zip"
 
           ZIP_FILE=$(find . -maxdepth 1 -type f -iname "*.zip" | head -n 1)
 
           if [ -z "$ZIP_FILE" ]; then
-            echo "ERRO: Nenhum ZIP encontrado na raiz."
+            echo "ERRO: Nenhum ZIP encontrado."
             exit 1
           fi
 
           echo "ZIP_FILE=$ZIP_FILE" >> "$GITHUB_ENV"
-
           echo "ZIP encontrado: $ZIP_FILE"
 
-      - name: Extrair arquivos ZIP
+      - name: Extrair projeto
         run: |
           mkdir -p extracted
-
           unzip -o "$ZIP_FILE" -d extracted
 
           PROJECT_FILE=$(find extracted -name project.godot -print -quit)
 
           if [ -z "$PROJECT_FILE" ]; then
-
-            echo "Procurando ZIP interno..."
-
             NESTED_ZIP=$(find extracted -type f -iname "*.zip" -print -quit)
 
             if [ -n "$NESTED_ZIP" ]; then
@@ -67,15 +64,12 @@ jobs:
           fi
 
           if [ -z "$PROJECT_FILE" ]; then
-            echo "ERRO: project.godot não encontrado."
-            echo "Conteúdo extraído:"
+            echo "ERRO: project.godot nao encontrado."
             find extracted -maxdepth 4 -type f | head -100
             exit 1
           fi
 
           PROJECT_DIR=$(dirname "$PROJECT_FILE")
-
-          echo "Projeto encontrado em: $PROJECT_DIR"
 
           rsync -a \
             --exclude='.git/' \
@@ -84,7 +78,7 @@ jobs:
 
           test -f project.godot
 
-          echo "Projeto extraído na raiz com sucesso!"
+          echo "Projeto extraido na raiz!"
 
       - name: Configurar Java
         uses: actions/setup-java@v4
@@ -92,17 +86,27 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Configurar Android SDK
-        uses: android-actions/setup-android@v3
-
-      - name: Instalar componentes Android
+      - name: Configurar Android SDK e aceitar licencas
         run: |
-          yes | sdkmanager --licenses || true
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
 
-          sdkmanager \
+          if [ ! -f "$SDKMANAGER" ]; then
+            echo "ERRO: sdkmanager nao encontrado."
+            find "$ANDROID_HOME/cmdline-tools" -name sdkmanager
+            exit 1
+          fi
+
+          echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
+          echo "$ANDROID_HOME/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
+
+          yes | "$SDKMANAGER" --licenses
+
+          yes | "$SDKMANAGER" --install \
             "platform-tools" \
             "platforms;android-35" \
             "build-tools;35.0.0"
+
+          echo "Android SDK configurado!"
 
       - name: Instalar Godot 4.3
         run: |
@@ -118,7 +122,7 @@ jobs:
 
           godot --version
 
-      - name: Instalar templates Android do Godot
+      - name: Instalar templates Godot
         run: |
           mkdir -p ~/.local/share/godot/export_templates/4.3.stable
 
@@ -127,7 +131,6 @@ jobs:
             -O templates.tpz
 
           mkdir -p templates
-
           unzip -o templates.tpz -d templates
 
           cp templates/templates/* \
@@ -135,19 +138,12 @@ jobs:
 
       - name: Verificar projeto
         run: |
-          test -f project.godot || {
-            echo "ERRO: project.godot ausente."
-            exit 1
-          }
+          test -f project.godot
+          test -f export_presets.cfg
 
-          test -f export_presets.cfg || {
-            echo "ERRO: export_presets.cfg ausente."
-            exit 1
-          }
+          echo "Projeto e preset encontrados."
 
-          echo "Arquivos do projeto encontrados."
-
-      - name: Preparar Android
+      - name: Preparar chave de depuracao
         run: |
           mkdir -p ~/.android
 
@@ -165,7 +161,7 @@ jobs:
         run: |
           godot --headless --editor --path . --quit
 
-      - name: Compilar APK Android
+      - name: Compilar APK
         run: |
           mkdir -p build
 
@@ -176,9 +172,9 @@ jobs:
 
           test -s build/KINGDOMS.apk
 
-          echo "APK gerado com sucesso!"
+          echo "APK gerado!"
 
-      - name: Disponibilizar APK
+      - name: Publicar APK
         uses: actions/upload-artifact@v4
         with:
           name: KINGDOMS-ANDROID-APK
@@ -186,7 +182,7 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-      - name: Disponibilizar projeto extraído
+      - name: Publicar projeto extraido
         uses: actions/upload-artifact@v4
         with:
           name: KINGDOMS-PROJETO
@@ -198,4 +194,3 @@ jobs:
             assets/
           if-no-files-found: warn
           retention-days: 14
-          
