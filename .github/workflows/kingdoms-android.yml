@@ -6,16 +6,13 @@ on:
   push:
     branches:
       - main
-    paths:
-      - '*.zip'
-      - '.github/workflows/kingdoms-android.yml'
 
 permissions:
   contents: read
 
 jobs:
   build:
-    name: Gerar APK KINGDOMS
+    name: Preparar e gerar APK
     runs-on: ubuntu-22.04
 
     env:
@@ -31,10 +28,10 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y unzip rsync wget python3
 
-      - name: Extrair projeto do ZIP
+      - name: Encontrar e extrair projeto
         shell: bash
         run: |
-          set -e
+          set -euo pipefail
 
           mkdir -p extracted
 
@@ -45,28 +42,33 @@ jobs:
             exit 1
           fi
 
-          echo "Arquivo: $ZIP_FILE"
+          echo "Arquivo encontrado: $ZIP_FILE"
           unzip -o "$ZIP_FILE" -d extracted
 
-          PROJECT_FILE=$(find extracted -name project.godot -print -quit)
+          PROJECT_FILE=$(find extracted -type f -name project.godot -print -quit)
 
           if [ -z "$PROJECT_FILE" ]; then
             NESTED_ZIP=$(find extracted -type f -iname "*.zip" -print -quit)
 
-            if [ -n "$NESTED_ZIP" ]; then
-              mkdir -p extracted/nested
-              unzip -o "$NESTED_ZIP" -d extracted/nested
+            if [ -z "$NESTED_ZIP" ]; then
+              echo "ERRO: Nenhum projeto ou ZIP interno encontrado."
+              exit 1
             fi
 
-            PROJECT_FILE=$(find extracted -name project.godot -print -quit)
+            mkdir -p extracted/nested
+            unzip -o "$NESTED_ZIP" -d extracted/nested
+
+            PROJECT_FILE=$(find extracted -type f -name project.godot -print -quit)
           fi
 
           if [ -z "$PROJECT_FILE" ]; then
-            echo "ERRO: Projeto Godot nao encontrado."
+            echo "ERRO: project.godot nao encontrado."
             exit 1
           fi
 
           PROJECT_DIR=$(dirname "$PROJECT_FILE")
+
+          echo "Projeto encontrado: $PROJECT_DIR"
 
           rsync -a \
             --exclude='.git/' \
@@ -78,7 +80,46 @@ jobs:
           test -f project.godot
           test -f export_presets.cfg
 
-          echo "Projeto extraido com sucesso."
+      - name: Corrigir configuracao ETC2 ASTC
+        shell: bash
+        run: |
+          set -e
+
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+
+          path = Path("project.godot")
+          content = path.read_text(encoding="utf-8")
+
+          key = "textures/vram_compression/import_etc2_astc"
+
+          pattern = re.compile(
+              r"(?m)^" + re.escape(key) + r"\s*=.*$"
+          )
+
+          if pattern.search(content):
+              content = pattern.sub(key + "=true", content)
+          else:
+              match = re.search(r"(?m)^\[rendering\]\s*$", content)
+
+              if match:
+                  position = match.end()
+                  content = (
+                      content[:position]
+                      + "\n" + key + "=true"
+                      + content[position:]
+                  )
+              else:
+                  content += "\n\n[rendering]\n" + key + "=true\n"
+
+          path.write_text(content, encoding="utf-8")
+
+          assert key + "=true" in content
+          print("ETC2/ASTC ativado com sucesso.")
+          PY
+
+          grep -n -A 8 '^\[rendering\]' project.godot
 
       - name: Configurar Java 17
         uses: actions/setup-java@v4
@@ -181,55 +222,70 @@ jobs:
           echo "SDK: $ANDROID_HOME"
           echo "Java: $JAVA_HOME"
 
-      - name: Preparar preset original
+      - name: Corrigir preset Android
         shell: bash
         run: |
           set -e
-
-          if [ ! -f export_presets.cfg ]; then
-            echo "ERRO: export_presets.cfg ausente."
-            exit 1
-          fi
-
-          if ! grep -q 'platform="Android"' export_presets.cfg; then
-            echo "ERRO: Preset Android nao encontrado."
-            cat export_presets.cfg
-            exit 1
-          fi
 
           python3 - <<'PY'
           from pathlib import Path
           import re
 
-          p = Path("export_presets.cfg")
-          s = p.read_text(encoding="utf-8")
+          path = Path("export_presets.cfg")
+          content = path.read_text(encoding="utf-8")
 
-          s = re.sub(
+          content = re.sub(
+              r"(?m)^[ \t]+(dedicated_server=)",
+              r"\1",
+              content
+          )
+
+          content = re.sub(
               r'(?m)^export_path=.*$',
               'export_path="build/KINGDOMS-unsigned.apk"',
-              s
+              content
           )
 
-          s = re.sub(
-              r'(?m)^package/signed=.*$',
-              'package/signed=false',
-              s
+          content = re.sub(
+              r"(?m)^package/signed=.*$",
+              "package/signed=false",
+              content
           )
 
-          p.write_text(s, encoding="utf-8")
-          print("Preset Android preparado para assinatura posterior.")
+          path.write_text(content, encoding="utf-8")
+
+          if 'platform="Android"' not in content:
+              raise SystemExit("Preset Android nao encontrado.")
+
+          print("Preset Android corrigido.")
           PY
 
           cat export_presets.cfg
 
       - name: Importar recursos
         run: |
+          set -e
+
+          godot --headless --editor --path . --import
+
           godot --headless --editor --path . --quit
+
+      - name: Verificar configuracao do projeto
+        run: |
+          set -e
+
+          test -f project.godot
+          test -f scenes/main.tscn
+          test -f scripts/game.gd
+          test -f assets/models/hero_ranger.glb
+          test -f assets/models/town_hall.glb
+
+          echo "Arquivos principais encontrados."
 
       - name: Exportar APK
         shell: bash
         run: |
-          set -e
+          set -euo pipefail
 
           mkdir -p build
 
@@ -241,7 +297,7 @@ jobs:
 
           test -s build/KINGDOMS-unsigned.apk
 
-          echo "Exportacao Godot concluida."
+          echo "Exportacao concluida."
 
       - name: Alinhar e assinar APK
         shell: bash
@@ -262,14 +318,11 @@ jobs:
             --out build/KINGDOMS.apk \
             build/KINGDOMS-aligned.apk
 
-          "$TOOLS/apksigner" verify --verbose \
-            build/KINGDOMS.apk
+          "$TOOLS/apksigner" verify --verbose build/KINGDOMS.apk
 
           unzip -t build/KINGDOMS.apk
 
-          test -s build/KINGDOMS.apk
-
-          echo "APK assinado e verificado."
+          echo "APK assinado e validado."
 
       - name: Publicar APK
         uses: actions/upload-artifact@v4
@@ -279,14 +332,14 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-      - name: Publicar diagnosticos
+      - name: Salvar diagnosticos
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: KINGDOMS-LOGS
           path: |
             build-export.log
-            export_presets.cfg
             project.godot
+            export_presets.cfg
           if-no-files-found: warn
           retention-days: 7
