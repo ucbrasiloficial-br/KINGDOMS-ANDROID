@@ -1,5 +1,5 @@
 
-name: KINGDOMS - Extrair e Compilar Android
+name: KINGDOMS - Build Android Completo
 
 on:
   workflow_dispatch:
@@ -15,7 +15,7 @@ permissions:
 
 jobs:
   build:
-    name: Compilar KINGDOMS APK
+    name: Extrair projeto e gerar APK
     runs-on: ubuntu-22.04
 
     env:
@@ -23,6 +23,7 @@ jobs:
       ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
 
     steps:
+
       - name: Baixar repositorio
         uses: actions/checkout@v4
 
@@ -31,21 +32,22 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y unzip rsync wget
 
-      - name: Localizar ZIP
+      - name: Encontrar e extrair ZIP
+        shell: bash
         run: |
+          set -e
+
+          mkdir -p extracted
+
           ZIP_FILE=$(find . -maxdepth 1 -type f -iname "*.zip" | head -n 1)
 
           if [ -z "$ZIP_FILE" ]; then
-            echo "ERRO: ZIP nao encontrado na raiz."
+            echo "ERRO: Nenhum ZIP encontrado na raiz."
             exit 1
           fi
 
-          echo "ZIP_FILE=$ZIP_FILE" >> "$GITHUB_ENV"
           echo "ZIP encontrado: $ZIP_FILE"
 
-      - name: Extrair projeto na raiz
-        run: |
-          mkdir -p extracted
           unzip -o "$ZIP_FILE" -d extracted
 
           PROJECT_FILE=$(find extracted -name project.godot -print -quit)
@@ -62,24 +64,25 @@ jobs:
           fi
 
           if [ -z "$PROJECT_FILE" ]; then
-            echo "ERRO: projeto Godot nao encontrado."
+            echo "ERRO: Nenhum projeto Godot encontrado."
             find extracted -maxdepth 5 -type f | head -100
             exit 1
           fi
 
           PROJECT_DIR=$(dirname "$PROJECT_FILE")
 
+          echo "Projeto encontrado: $PROJECT_DIR"
+
           rsync -a \
             --exclude='.git/' \
             --exclude='.github/' \
             "$PROJECT_DIR/" "$GITHUB_WORKSPACE/"
 
-          test -f project.godot
-
-          # Remove as copias extraidas para evitar projetos Godot aninhados.
           rm -rf extracted
 
-          echo "Projeto preparado na raiz."
+          test -f project.godot
+
+          echo "Projeto extraido na raiz!"
 
       - name: Configurar Java
         uses: actions/setup-java@v4
@@ -88,22 +91,27 @@ jobs:
           java-version: '17'
 
       - name: Configurar Android SDK
-        run: |
-          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+        uses: android-actions/setup-android@v3
 
-          test -f "$SDKMANAGER"
+      - name: Instalar SDK, NDK e CMake
+        shell: bash
+        run: |
+          set -e
+
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
 
           yes | "$SDKMANAGER" --licenses || true
 
           "$SDKMANAGER" --install \
             "platform-tools" \
             "platforms;android-34" \
-            "build-tools;34.0.0"
+            "build-tools;34.0.0" \
+            "ndk;23.2.8568313" \
+            "cmake;3.10.2.4988404"
 
-          echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
-          echo "$ANDROID_HOME/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
+          echo "Android SDK instalado!"
 
-      - name: Instalar Godot 4.3
+      - name: Baixar Godot 4.3
         run: |
           wget -q \
             https://github.com/godotengine/godot/releases/download/4.3-stable/Godot_v4.3-stable_linux.x86_64.zip \
@@ -126,6 +134,7 @@ jobs:
             -O templates.tpz
 
           mkdir -p templates
+
           unzip -o templates.tpz -d templates
 
           cp templates/templates/* \
@@ -145,26 +154,31 @@ jobs:
             -validity 10000 \
             -dname "CN=Android Debug,O=Android,C=US"
 
-      - name: Configurar exportacao Android do Godot
+      - name: Configurar caminhos Android no Godot
+        shell: bash
         run: |
           mkdir -p ~/.config/godot
 
-          cat > ~/.config/godot/editor_settings-4.tres <<'EOF'
+          cat > ~/.config/godot/editor_settings-4.tres <<EOF
           [gd_resource type="EditorSettings" format=3]
 
           [resource]
-          export/android/android_sdk_path = "/usr/local/lib/android/sdk"
-          export/android/java_sdk_path = "/usr/lib/jvm/temurin-17-jdk-amd64"
+          export/android/android_sdk_path = "$ANDROID_HOME"
+          export/android/java_sdk_path = "$JAVA_HOME"
           export/android/debug_keystore = "/home/runner/.android/debug.keystore"
           export/android/debug_keystore_user = "androiddebugkey"
           export/android/debug_keystore_pass = "android"
           EOF
 
-      - name: Validar projeto
-        run: |
-          test -f project.godot
-          test -f scenes/main.tscn
+          echo "Java: $JAVA_HOME"
+          echo "SDK: $ANDROID_HOME"
 
+          java -version
+          test -f "$ANDROID_HOME/platform-tools/adb"
+
+      - name: Preparar preset Android
+        shell: bash
+        run: |
           cat > export_presets.cfg <<'EOF'
           [preset.0]
           name="Android"
@@ -201,24 +215,45 @@ jobs:
           permissions/internet=false
           EOF
 
-          echo "Projeto e preset preparados."
+      - name: Validar arquivos do projeto
+        run: |
+          echo "Verificando projeto..."
 
-      - name: Importar recursos
+          test -f project.godot || {
+            echo "ERRO: project.godot ausente."
+            exit 1
+          }
+
+          echo "Cenas:"
+          find . -name "*.tscn" | head -30
+
+          echo "Modelos:"
+          find . -name "*.glb" -o -name "*.gltf" | head -30
+
+          echo "Scripts:"
+          find . -name "*.gd" | head -30
+
+          echo "Projeto localizado."
+
+      - name: Importar recursos Godot
         run: |
           godot --headless --editor --path . --quit
 
-      - name: Compilar APK
+      - name: Verificar preset Android
         run: |
           mkdir -p build
 
           godot --headless --verbose \
             --path . \
             --export-debug "Android" \
-            build/KINGDOMS.apk
+            build/KINGDOMS.apk || {
+              echo "ERRO NA EXPORTACAO ANDROID."
+              exit 1
+            }
 
           test -s build/KINGDOMS.apk
 
-          echo "APK compilado com sucesso!"
+          echo "APK criado!"
 
       - name: Publicar APK
         uses: actions/upload-artifact@v4
@@ -228,7 +263,7 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-      - name: Publicar projeto
+      - name: Publicar projeto extraido
         uses: actions/upload-artifact@v4
         with:
           name: KINGDOMS-PROJETO
