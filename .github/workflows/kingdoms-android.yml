@@ -1,125 +1,87 @@
-
-name: KINGDOMS - Build Android Completo
+name: KINGDOMS - Extrair ZIP e compilar Android
 
 on:
   workflow_dispatch:
+    inputs:
+      zip_file:
+        description: 'ZIP enviado para a raiz (auto = localizar o unico ZIP que contem project.godot)'
+        required: false
+        default: 'auto'
+        type: string
   push:
-    branches:
-      - main
+    branches: [ main ]
+    paths:
+      - '*.zip'
+      - '.github/workflows/android.yml'
 
 permissions:
   contents: read
 
 jobs:
   build:
-    name: Preparar e gerar APK
+    name: Extrair projeto, validar Godot e gerar APK
     runs-on: ubuntu-22.04
-
+    timeout-minutes: 45
     env:
       ANDROID_HOME: /usr/local/lib/android/sdk
       ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+      PROJECT_ZIP: ${{ github.event.inputs.zip_file || 'auto' }}
 
     steps:
-      - name: Baixar repositorio
+      - name: Baixar repositório
         uses: actions/checkout@v4
 
-      - name: Instalar ferramentas
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y unzip rsync wget python3
-
-      - name: Encontrar e extrair projeto
+      - name: Extrair automaticamente o ZIP enviado à raiz
         shell: bash
         run: |
           set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/kingdoms-unpacked"
 
-          mkdir -p extracted
+          if [[ -f "project.godot" ]]; then
+            echo "Projeto Godot já está na raiz; nenhuma extração é necessária."
+          else
+            mapfile -d '' -t valid_zips < <(
+              while IFS= read -r -d '' f; do
+                if unzip -Z1 "$f" 2>/dev/null | grep -Eq '(^|/)project\.godot$'; then
+                  printf '%s\0' "$f"
+                fi
+              done < <(find . -maxdepth 3 -type f -iname '*.zip' ! -path './.git/*' -print0)
+            )
 
-          ZIP_FILE=$(find . -maxdepth 1 -type f -iname "*.zip" | head -n 1)
-
-          if [ -z "$ZIP_FILE" ]; then
-            echo "ERRO: Nenhum ZIP encontrado na raiz."
-            exit 1
-          fi
-
-          echo "Arquivo encontrado: $ZIP_FILE"
-          unzip -o "$ZIP_FILE" -d extracted
-
-          PROJECT_FILE=$(find extracted -type f -name project.godot -print -quit)
-
-          if [ -z "$PROJECT_FILE" ]; then
-            NESTED_ZIP=$(find extracted -type f -iname "*.zip" -print -quit)
-
-            if [ -z "$NESTED_ZIP" ]; then
-              echo "ERRO: Nenhum projeto ou ZIP interno encontrado."
-              exit 1
+            if [[ "$PROJECT_ZIP" != "auto" ]]; then
+              [[ -f "$PROJECT_ZIP" ]] || { echo "ZIP indicado não encontrado: $PROJECT_ZIP"; exit 1; }
+              unzip -q "$PROJECT_ZIP" -d "$RUNNER_TEMP/kingdoms-unpacked"
+            else
+              if [[ ${#valid_zips[@]} -ne 1 ]]; then
+                echo "Esperava exatamente um ZIP contendo project.godot; encontrei ${#valid_zips[@]}."
+                echo "Apague ZIPs antigos da raiz ou informe zip_file no botão Run workflow."
+                printf 'ZIP válido: %s\n' "${valid_zips[@]:-nenhum}"
+                exit 1
+              fi
+              echo "Extraindo: ${valid_zips[0]}"
+              unzip -q "${valid_zips[0]}" -d "$RUNNER_TEMP/kingdoms-unpacked"
             fi
 
-            mkdir -p extracted/nested
-            unzip -o "$NESTED_ZIP" -d extracted/nested
-
-            PROJECT_FILE=$(find extracted -type f -name project.godot -print -quit)
+            mapfile -t projects < <(find "$RUNNER_TEMP/kingdoms-unpacked" -type f -name project.godot -not -path '*/.godot/*')
+            if [[ ${#projects[@]} -ne 1 ]]; then
+              echo "O ZIP precisa conter exatamente um project.godot; encontrados: ${#projects[@]}"
+              printf '%s\n' "${projects[@]:-nenhum}"
+              exit 1
+            fi
+            project_dir="$(dirname "${projects[0]}")"
+            echo "Projeto localizado em: $project_dir"
+            rsync -a --delete \
+              --exclude='.git/' \
+              --exclude='.godot/' \
+              --exclude='.github/' \
+              "$project_dir/" ./
           fi
-
-          if [ -z "$PROJECT_FILE" ]; then
-            echo "ERRO: project.godot nao encontrado."
-            exit 1
-          fi
-
-          PROJECT_DIR=$(dirname "$PROJECT_FILE")
-
-          echo "Projeto encontrado: $PROJECT_DIR"
-
-          rsync -a \
-            --exclude='.git/' \
-            --exclude='.github/' \
-            "$PROJECT_DIR/" "$GITHUB_WORKSPACE/"
-
-          rm -rf extracted
 
           test -f project.godot
           test -f export_presets.cfg
-
-      - name: Corrigir configuracao ETC2 ASTC
-        shell: bash
-        run: |
-          set -e
-
-          python3 - <<'PY'
-          from pathlib import Path
-          import re
-
-          path = Path("project.godot")
-          content = path.read_text(encoding="utf-8")
-
-          key = "textures/vram_compression/import_etc2_astc"
-
-          pattern = re.compile(
-              r"(?m)^" + re.escape(key) + r"\s*=.*$"
-          )
-
-          if pattern.search(content):
-              content = pattern.sub(key + "=true", content)
-          else:
-              match = re.search(r"(?m)^\[rendering\]\s*$", content)
-
-              if match:
-                  position = match.end()
-                  content = (
-                      content[:position]
-                      + "\n" + key + "=true"
-                      + content[position:]
-                  )
-              else:
-                  content += "\n\n[rendering]\n" + key + "=true\n"
-
-          path.write_text(content, encoding="utf-8")
-
-          assert key + "=true" in content
-          print("ETC2/ASTC ativado com sucesso.")
-          PY
-
-          grep -n -A 8 '^\[rendering\]' project.godot
+          test -f scenes/main.tscn
+          test -f scripts/game.gd
+          echo "Projeto extraído e estrutura principal encontrada."
 
       - name: Configurar Java 17
         uses: actions/setup-java@v4
@@ -127,202 +89,106 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Instalar Android SDK
-        shell: bash
-        run: |
-          set -e
+      - name: Instalar Godot 4.3 e templates Android
+        uses: chickensoft-games/setup-godot@v1
+        with:
+          version: 4.3.0
+          use-dotnet: false
+          include-templates: true
 
-          SDKMANAGER=$(find "$ANDROID_HOME/cmdline-tools" \
-            -type f -name sdkmanager | sort -V | tail -n 1)
-
-          if [ -z "$SDKMANAGER" ]; then
-            echo "ERRO: sdkmanager nao encontrado."
-            exit 1
-          fi
-
-          yes | "$SDKMANAGER" --licenses || true
-
-          "$SDKMANAGER" --install \
-            "platform-tools" \
-            "platforms;android-34" \
-            "build-tools;34.0.0" \
-            "ndk;23.2.8568313" \
-            "cmake;3.10.2.4988404"
-
-          echo "Android SDK instalado."
-
-      - name: Instalar Godot 4.3
-        run: |
-          set -e
-
-          wget -q \
-            https://github.com/godotengine/godot/releases/download/4.3-stable/Godot_v4.3-stable_linux.x86_64.zip \
-            -O godot.zip
-
-          unzip -o godot.zip -d godot-bin
-
-          chmod +x godot-bin/Godot_v4.3-stable_linux.x86_64
-
-          sudo mv godot-bin/Godot_v4.3-stable_linux.x86_64 \
-            /usr/local/bin/godot
-
-          godot --version
-
-      - name: Instalar templates Android
-        run: |
-          set -e
-
-          mkdir -p ~/.local/share/godot/export_templates/4.3.stable
-
-          wget -q \
-            https://github.com/godotengine/godot/releases/download/4.3-stable/Godot_v4.3-stable_export_templates.tpz \
-            -O templates.tpz
-
-          mkdir -p templates
-          unzip -o templates.tpz -d templates
-
-          cp templates/templates/* \
-            ~/.local/share/godot/export_templates/4.3.stable/
-
-      - name: Criar chave de assinatura
-        run: |
-          set -e
-
-          mkdir -p ~/.android
-
-          keytool -genkeypair \
-            -keystore ~/.android/debug.keystore \
-            -storepass android \
-            -alias androiddebugkey \
-            -keypass android \
-            -keyalg RSA \
-            -keysize 2048 \
-            -validity 10000 \
-            -dname "CN=KINGDOMS Debug,O=KINGDOMS,C=BR"
-
-      - name: Configurar Android no Godot
-        shell: bash
-        run: |
-          set -e
-
-          mkdir -p ~/.config/godot
-
-          cat > ~/.config/godot/editor_settings-4.tres <<EOF
-          [gd_resource type="EditorSettings" format=3]
-
-          [resource]
-          export/android/android_sdk_path = "$ANDROID_HOME"
-          export/android/java_sdk_path = "$JAVA_HOME"
-          export/android/debug_keystore = "/home/runner/.android/debug.keystore"
-          export/android/debug_keystore_user = "androiddebugkey"
-          export/android/debug_keystore_pass = "android"
-          EOF
-
-          java -version
-          echo "SDK: $ANDROID_HOME"
-          echo "Java: $JAVA_HOME"
-
-      - name: Corrigir preset Android
-        shell: bash
-        run: |
-          set -e
-
-          python3 - <<'PY'
-          from pathlib import Path
-          import re
-
-          path = Path("export_presets.cfg")
-          content = path.read_text(encoding="utf-8")
-
-          content = re.sub(
-              r"(?m)^[ \t]+(dedicated_server=)",
-              r"\1",
-              content
-          )
-
-          content = re.sub(
-              r'(?m)^export_path=.*$',
-              'export_path="build/KINGDOMS-unsigned.apk"',
-              content
-          )
-
-          content = re.sub(
-              r"(?m)^package/signed=.*$",
-              "package/signed=false",
-              content
-          )
-
-          path.write_text(content, encoding="utf-8")
-
-          if 'platform="Android"' not in content:
-              raise SystemExit("Preset Android nao encontrado.")
-
-          print("Preset Android corrigido.")
-          PY
-
-          cat export_presets.cfg
-
-      - name: Importar recursos
-        run: |
-          set -e
-
-          godot --headless --editor --path . --import
-
-          godot --headless --editor --path . --quit
-
-      - name: Verificar configuracao do projeto
-        run: |
-          set -e
-
-          test -f project.godot
-          test -f scenes/main.tscn
-          test -f scripts/game.gd
-          test -f assets/models/hero_ranger.glb
-          test -f assets/models/town_hall.glb
-
-          echo "Arquivos principais encontrados."
-
-      - name: Exportar APK
+      - name: Instalar SDK Android e aceitar licenças
         shell: bash
         run: |
           set -euo pipefail
+          SDKMANAGER="$(find "$ANDROID_HOME/cmdline-tools" -type f -name sdkmanager | sort -V | tail -n 1)"
+          test -x "$SDKMANAGER"
+          yes | "$SDKMANAGER" --licenses >/dev/null || true
+          "$SDKMANAGER" --install \
+            "platform-tools" \
+            "platforms;android-34" \
+            "build-tools;34.0.0"
 
-          mkdir -p build
-
-          godot --headless --verbose \
-            --path . \
-            --export-debug "Android" \
-            build/KINGDOMS-unsigned.apk \
-            2>&1 | tee build-export.log
-
-          test -s build/KINGDOMS-unsigned.apk
-
-          echo "Exportacao concluida."
-
-      - name: Alinhar e assinar APK
+      - name: Validar modelos, texturas e caminhos locais
         shell: bash
         run: |
-          set -e
+          set -euo pipefail
+          python3 tools/validate_assets.py
 
+      - name: Preparar chave Android de depuração
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.android"
+          if [[ ! -f "$HOME/.android/debug.keystore" ]]; then
+            keytool -genkeypair -noprompt \
+              -keystore "$HOME/.android/debug.keystore" \
+              -storepass android \
+              -alias androiddebugkey \
+              -keypass android \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=KINGDOMS Debug,O=KINGDOMS,C=BR"
+          fi
+
+      - name: Configurar caminhos do Android no Godot
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.config/godot"
+          cat > "$HOME/.config/godot/editor_settings-4.tres" <<EOF
+          [gd_resource type="EditorSettings" format=3]
+          [resource]
+          export/android/android_sdk_path = "$ANDROID_HOME"
+          export/android/java_sdk_path = "$JAVA_HOME"
+          export/android/debug_keystore = "$HOME/.android/debug.keystore"
+          export/android/debug_keystore_user = "androiddebugkey"
+          export/android/debug_keystore_pass = "android"
+          EOF
+          java -version
+          godot --version
+
+      - name: Importar recursos do projeto
+        shell: bash
+        run: |
+          set -euo pipefail
+          godot --headless --editor --path . --import 2>&1 | tee godot-import.log
+          if grep -E 'SCRIPT ERROR|Parse Error|Failed to load script|ERROR:' godot-import.log; then
+            echo "Erro durante importação do projeto Godot."
+            exit 1
+          fi
+
+      - name: Executar a cena principal para detectar erros
+        shell: bash
+        run: |
+          set -euo pipefail
+          godot --headless --path . --quit-after 12 2>&1 | tee godot-runtime.log
+          if grep -E 'SCRIPT ERROR|Parse Error|Failed to load script|ERROR:' godot-runtime.log; then
+            echo "A cena principal apresentou erros de execução. APK não será publicado."
+            exit 1
+          fi
+
+      - name: Exportar APK Android
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p build
+          godot --headless --path . --export-debug "Android" build/KINGDOMS-unsigned.apk 2>&1 | tee godot-export.log
+          test -s build/KINGDOMS-unsigned.apk
+
+      - name: Alinhar, assinar e verificar APK
+        shell: bash
+        run: |
+          set -euo pipefail
           TOOLS="$ANDROID_HOME/build-tools/34.0.0"
-
-          "$TOOLS/zipalign" -f -v 4 \
-            build/KINGDOMS-unsigned.apk \
-            build/KINGDOMS-aligned.apk
-
+          "$TOOLS/zipalign" -f -v 4 build/KINGDOMS-unsigned.apk build/KINGDOMS-aligned.apk
           "$TOOLS/apksigner" sign \
-            --ks ~/.android/debug.keystore \
+            --ks "$HOME/.android/debug.keystore" \
             --ks-key-alias androiddebugkey \
             --ks-pass pass:android \
             --key-pass pass:android \
-            --out build/KINGDOMS.apk \
-            build/KINGDOMS-aligned.apk
-
+            --out build/KINGDOMS.apk build/KINGDOMS-aligned.apk
           "$TOOLS/apksigner" verify --verbose build/KINGDOMS.apk
-
           unzip -t build/KINGDOMS.apk
-
-          echo "APK assinado e validado."
+          test "$(stat -c%s build/KINGDOMS.apk)" -gt 1000000
 
       - name: Publicar APK
         uses: actions/upload-artifact@v4
@@ -332,14 +198,14 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-      - name: Salvar diagnosticos
+      - name: Publicar logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: KINGDOMS-LOGS
+          name: KINGDOMS-BUILD-LOGS
           path: |
-            build-export.log
-            project.godot
-            export_presets.cfg
+            godot-import.log
+            godot-runtime.log
+            godot-export.log
           if-no-files-found: warn
           retention-days: 7
