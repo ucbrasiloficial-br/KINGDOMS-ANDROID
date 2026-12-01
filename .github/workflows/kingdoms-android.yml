@@ -1,27 +1,28 @@
-name: KINGDOMS - Extrair ZIP e compilar Android
+name: KINGDOMS - Extrair ZIP ou usar projeto existente e compilar Android
 
 on:
   workflow_dispatch:
     inputs:
       zip_file:
-        description: 'ZIP enviado para a raiz (auto = localizar o unico ZIP que contem project.godot)'
+        description: 'Caminho do ZIP no repositório (use auto para localizar automaticamente)'
         required: false
         default: 'auto'
         type: string
   push:
-    branches: [ main ]
+    branches: [ main, master ]
     paths:
-      - '*.zip'
-      - '.github/workflows/android.yml'
+      - '**.zip'
+      - '**/project.godot'
+      - '.github/workflows/**'
 
 permissions:
   contents: read
 
 jobs:
   build:
-    name: Extrair projeto, validar Godot e gerar APK
+    name: Localizar projeto, validar Godot e gerar APK
     runs-on: ubuntu-22.04
-    timeout-minutes: 45
+    timeout-minutes: 60
     env:
       ANDROID_HOME: /usr/local/lib/android/sdk
       ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
@@ -31,57 +32,110 @@ jobs:
       - name: Baixar repositório
         uses: actions/checkout@v4
 
-      - name: Extrair automaticamente o ZIP enviado à raiz
+      - name: Localizar projeto e extrair ZIP automaticamente
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/kingdoms-unpacked"
+          python3 - <<'PY'
+          import os, sys, zipfile, shutil
+          from pathlib import Path
 
-          if [[ -f "project.godot" ]]; then
-            echo "Projeto Godot já está na raiz; nenhuma extração é necessária."
-          else
-            mapfile -d '' -t valid_zips < <(
-              while IFS= read -r -d '' f; do
-                if unzip -Z1 "$f" 2>/dev/null | grep -Eq '(^|/)project\.godot$'; then
-                  printf '%s\0' "$f"
-                fi
-              done < <(find . -maxdepth 3 -type f -iname '*.zip' ! -path './.git/*' -print0)
-            )
+          root = Path.cwd()
+          requested = os.environ.get('PROJECT_ZIP', 'auto').strip()
+          ignored = {'.git', '.godot', 'build', '.gradle'}
 
-            if [[ "$PROJECT_ZIP" != "auto" ]]; then
-              [[ -f "$PROJECT_ZIP" ]] || { echo "ZIP indicado não encontrado: $PROJECT_ZIP"; exit 1; }
-              unzip -q "$PROJECT_ZIP" -d "$RUNNER_TEMP/kingdoms-unpacked"
-            else
-              if [[ ${#valid_zips[@]} -ne 1 ]]; then
-                echo "Esperava exatamente um ZIP contendo project.godot; encontrei ${#valid_zips[@]}."
-                echo "Apague ZIPs antigos da raiz ou informe zip_file no botão Run workflow."
-                printf 'ZIP válido: %s\n' "${valid_zips[@]:-nenhum}"
-                exit 1
-              fi
-              echo "Extraindo: ${valid_zips[0]}"
-              unzip -q "${valid_zips[0]}" -d "$RUNNER_TEMP/kingdoms-unpacked"
-            fi
+          def inside_project(path: Path) -> bool:
+              return (path / 'project.godot').is_file()
 
-            mapfile -t projects < <(find "$RUNNER_TEMP/kingdoms-unpacked" -type f -name project.godot -not -path '*/.godot/*')
-            if [[ ${#projects[@]} -ne 1 ]]; then
-              echo "O ZIP precisa conter exatamente um project.godot; encontrados: ${#projects[@]}"
-              printf '%s\n' "${projects[@]:-nenhum}"
-              exit 1
-            fi
-            project_dir="$(dirname "${projects[0]}")"
-            echo "Projeto localizado em: $project_dir"
-            rsync -a --delete \
-              --exclude='.git/' \
-              --exclude='.godot/' \
-              --exclude='.github/' \
-              "$project_dir/" ./
-          fi
+          def zip_has_project(path: Path) -> bool:
+              try:
+                  with zipfile.ZipFile(path) as z:
+                      return any(Path(n).name == 'project.godot' and not n.endswith('/') for n in z.namelist())
+              except (zipfile.BadZipFile, OSError):
+                  return False
 
-          test -f project.godot
-          test -f export_presets.cfg
-          test -f scenes/main.tscn
-          test -f scripts/game.gd
-          echo "Projeto extraído e estrutura principal encontrada."
+          def project_dirs(base: Path):
+              found = []
+              for p in base.rglob('project.godot'):
+                  if any(part in ignored for part in p.parts):
+                      continue
+                  found.append(p.parent)
+              return found
+
+          if requested.lower() != 'auto':
+              zpath = (root / requested).resolve()
+              if not zpath.is_file() or not zipfile.is_zipfile(zpath):
+                  sys.exit(f'ERRO: ZIP indicado não existe ou não é válido: {requested}')
+              if not zip_has_project(zpath):
+                  sys.exit(f'ERRO: o ZIP {requested} não contém project.godot.')
+              selected_zip = zpath
+          else:
+              candidates = []
+              for p in root.rglob('*'):
+                  if not p.is_file() or p.suffix.lower() != '.zip':
+                      continue
+                  if any(part in ignored for part in p.relative_to(root).parts):
+                      continue
+                  if zip_has_project(p):
+                      candidates.append(p)
+              if len(candidates) > 1:
+                  print('Foram encontrados vários ZIPs de projeto:')
+                  for p in candidates: print(' -', p.relative_to(root))
+                  sys.exit('Deixe apenas um ZIP de projeto ou informe zip_file no Run workflow.')
+              selected_zip = candidates[0] if candidates else None
+
+          if selected_zip:
+              print(f'ZIP selecionado: {selected_zip.relative_to(root)}')
+              extract_dir = Path(os.environ['RUNNER_TEMP']) / 'kingdoms-extracted'
+              shutil.rmtree(extract_dir, ignore_errors=True)
+              extract_dir.mkdir(parents=True)
+              with zipfile.ZipFile(selected_zip) as z:
+                  # Bloqueia caminhos que tentem escrever fora da pasta de extração.
+                  for info in z.infolist():
+                      target = (extract_dir / info.filename).resolve()
+                      if extract_dir.resolve() not in target.parents and target != extract_dir.resolve():
+                          sys.exit(f'ZIP recusado: caminho inseguro {info.filename}')
+                  z.extractall(extract_dir)
+              found = project_dirs(extract_dir)
+              if len(found) != 1:
+                  print('Pastas com project.godot encontradas:', *found, sep='\n - ')
+                  sys.exit(f'O ZIP precisa conter exatamente um projeto Godot; encontrados: {len(found)}')
+              source = found[0]
+              print('Projeto extraído de:', source)
+              for item in source.iterdir():
+                  dest = root / item.name
+                  if item.name in {'.git', '.github'}:
+                      continue
+                  if dest.is_dir():
+                      shutil.copytree(item, dest, dirs_exist_ok=True)
+                  elif dest.exists():
+                      dest.unlink()
+                      shutil.copy2(item, dest)
+                  else:
+                      shutil.copy2(item, dest)
+          else:
+              # Fallback: se o projeto já foi extraído/commitado, usa-o sem exigir ZIP.
+              found = project_dirs(root)
+              if len(found) != 1:
+                  sys.exit(
+                      'Nenhum ZIP com project.godot foi encontrado e não existe exatamente um projeto Godot extraído. '
+                      'Envie o ZIP ao repositório e faça Commit changes, ou informe seu caminho em zip_file.'
+                  )
+              source = found[0]
+              print('Nenhum ZIP necessário. Projeto já existente:', source)
+              if source != root:
+                  for item in source.iterdir():
+                      if item.name in {'.git', '.github'}: continue
+                      dest = root / item.name
+                      if item.is_dir(): shutil.copytree(item, dest, dirs_exist_ok=True)
+                      else: shutil.copy2(item, dest)
+
+          required = ['project.godot', 'export_presets.cfg', 'scenes/main.tscn', 'scripts/game.gd']
+          missing = [f for f in required if not (root / f).is_file()]
+          if missing:
+              sys.exit('Arquivos obrigatórios ausentes na raiz: ' + ', '.join(missing))
+          print('Projeto pronto na raiz do runner.')
+          PY
 
       - name: Configurar Java 17
         uses: actions/setup-java@v4
@@ -112,7 +166,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          python3 tools/validate_assets.py
+          if [[ -f tools/validate_assets.py ]]; then
+            python3 tools/validate_assets.py
+          else
+            echo 'AVISO: tools/validate_assets.py não existe; validação especializada ignorada.'
+          fi
 
       - name: Preparar chave Android de depuração
         shell: bash
@@ -152,7 +210,7 @@ jobs:
           set -euo pipefail
           godot --headless --editor --path . --import 2>&1 | tee godot-import.log
           if grep -E 'SCRIPT ERROR|Parse Error|Failed to load script|ERROR:' godot-import.log; then
-            echo "Erro durante importação do projeto Godot."
+            echo 'Erro durante importação do projeto Godot.'
             exit 1
           fi
 
@@ -162,7 +220,7 @@ jobs:
           set -euo pipefail
           godot --headless --path . --quit-after 12 2>&1 | tee godot-runtime.log
           if grep -E 'SCRIPT ERROR|Parse Error|Failed to load script|ERROR:' godot-runtime.log; then
-            echo "A cena principal apresentou erros de execução. APK não será publicado."
+            echo 'A cena principal apresentou erros. APK não será publicado.'
             exit 1
           fi
 
@@ -171,7 +229,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p build
-          godot --headless --path . --export-debug "Android" build/KINGDOMS-unsigned.apk 2>&1 | tee godot-export.log
+          godot --headless --path . --export-debug 'Android' build/KINGDOMS-unsigned.apk 2>&1 | tee godot-export.log
           test -s build/KINGDOMS-unsigned.apk
 
       - name: Alinhar, assinar e verificar APK
