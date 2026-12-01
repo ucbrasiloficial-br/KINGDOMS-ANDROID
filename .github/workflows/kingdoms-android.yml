@@ -90,7 +90,6 @@ jobs:
               shutil.rmtree(extract_dir, ignore_errors=True)
               extract_dir.mkdir(parents=True)
               with zipfile.ZipFile(selected_zip) as z:
-                  # Bloqueia caminhos que tentem escrever fora da pasta de extração.
                   for info in z.infolist():
                       target = (extract_dir / info.filename).resolve()
                       if extract_dir.resolve() not in target.parents and target != extract_dir.resolve():
@@ -102,33 +101,30 @@ jobs:
                   sys.exit(f'O ZIP precisa conter exatamente um projeto Godot; encontrados: {len(found)}')
               source = found[0]
               print('Projeto extraído de:', source)
-              for item in source.iterdir():
-                  dest = root / item.name
-                  if item.name in {'.git', '.github'}:
-                      continue
-                  if dest.is_dir():
-                      shutil.copytree(item, dest, dirs_exist_ok=True)
-                  elif dest.exists():
-                      dest.unlink()
-                      shutil.copy2(item, dest)
-                  else:
-                      shutil.copy2(item, dest)
+              # Copia a árvore inteira. copy2 só aceita arquivos; usar copytree
+              # evita IsADirectoryError em pastas como scenes/, assets/ e scripts/.
+              shutil.copytree(
+                  source,
+                  root,
+                  dirs_exist_ok=True,
+                  ignore=shutil.ignore_patterns('.git', '.github', '.godot', 'build', '.gradle')
+              )
           else:
-              # Fallback: se o projeto já foi extraído/commitado, usa-o sem exigir ZIP.
               found = project_dirs(root)
               if len(found) != 1:
                   sys.exit(
-                      'Nenhum ZIP com project.godot foi encontrado e não existe exatamente um projeto Godot extraído. '
-                      'Envie o ZIP ao repositório e faça Commit changes, ou informe seu caminho em zip_file.'
+                      'Nenhum ZIP válido foi encontrado e não existe exatamente um projeto Godot extraído. '
+                      'Envie o ZIP ao repositório e conclua Commit changes, ou informe zip_file no Run workflow.'
                   )
               source = found[0]
               print('Nenhum ZIP necessário. Projeto já existente:', source)
               if source != root:
-                  for item in source.iterdir():
-                      if item.name in {'.git', '.github'}: continue
-                      dest = root / item.name
-                      if item.is_dir(): shutil.copytree(item, dest, dirs_exist_ok=True)
-                      else: shutil.copy2(item, dest)
+                  shutil.copytree(
+                      source,
+                      root,
+                      dirs_exist_ok=True,
+                      ignore=shutil.ignore_patterns('.git', '.github', '.godot', 'build', '.gradle')
+                  )
 
           required = ['project.godot', 'export_presets.cfg', 'scenes/main.tscn', 'scripts/game.gd']
           missing = [f for f in required if not (root / f).is_file()]
